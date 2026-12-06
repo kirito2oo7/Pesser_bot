@@ -236,6 +236,57 @@ def start_command(message):
 
 
 # =========================================================
+# HELP COMMAND
+# =========================================================
+
+@bot.message_handler(commands=["help"])
+def help_command(message):
+
+    help_text = (
+        "ℹ️ Bot haqida yordam\n\n"
+        "Ushbu bot o'yin natijalarini qabul qilish uchun "
+        "mo'ljallangan.\n\n"
+        "❓ Muammo yuzaga keldimi?\n"
+        "💡 Taklif yoki maslahatingiz bormi?\n\n"
+        "Biz bilan bog'laning:\n"
+        "👤 Admin: @kirito_2oo7\n\n"
+        "Barcha savol va takliflaringizni yuborishingiz mumkin!"
+    )
+
+    bot.send_message(
+        message.chat.id,
+        help_text,
+        disable_web_page_preview=True
+    )
+
+
+# =========================================================
+# JOIN CHANNEL COMMAND
+# =========================================================
+
+@bot.message_handler(commands=["join"])
+def join_command(message):
+
+    keyboard = InlineKeyboardMarkup()
+
+    keyboard.add(
+        InlineKeyboardButton(
+            text="📢 Kanalga qo'shilish",
+            url="https://t.me/Abdugofforov_Firdavs"
+        )
+    )
+
+    bot.send_message(
+        message.chat.id,
+        "📢 Bizning Telegram kanalimiz!\n\n"
+        "Yangiliklar va boshqa foydali ma'lumotlar "
+        "uchun kanalimizga obuna bo'ling.",
+        reply_markup=keyboard
+    )
+
+
+
+# =========================================================
 # BOT STATUS
 # =========================================================
 
