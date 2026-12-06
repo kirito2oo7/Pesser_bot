@@ -1,16 +1,18 @@
-
 import os
 import logging
-import sqlite3
+from contextlib import contextmanager
+import sys
 
+import psycopg2
 import telebot
+
 from telebot import types
 from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
 from dotenv import load_dotenv
-import sys
+
 
 # =========================================================
-# CONFIGURATION
+# 1. CONFIGURATION
 # =========================================================
 
 load_dotenv()
@@ -18,19 +20,45 @@ load_dotenv()
 API_KEY = os.getenv("BOT_TOKEN")
 
 if not API_KEY:
-    raise ValueError("BOT_TOKEN was not found in .env")
+    raise ValueError("BOT_TOKEN not found in .env")
 
 bot = telebot.TeleBot(API_KEY)
 
-DB_NAME = "bot.db"
+DB_CONFIG = {
+    "host": os.getenv("DB_HOST"),
+    "port": os.getenv("DB_PORT", "5432"),
+    "database": os.getenv("DB_NAME"),
+    "user": os.getenv("DB_USER"),
+    "password": os.getenv("DB_PASSWORD"),
+    "connect_timeout": 10
+}
 
+# Check database configuration
+required_db_values = ["host", "database", "user", "password"]
+
+for key in required_db_values:
+    if not DB_CONFIG.get(key):
+        raise ValueError(f"Missing database configuration: {key}")
+
+# Admin Telegram IDs
 ADMIN_IDS = [
     1218750814,
     6945876603
 ]
 
-# Each admin can independently enter broadcast mode.
+# Channel link
+CHANNEL_URL = "https://t.me/Abdugofforov_Firdavs"
+
+# Admin contact
+ADMIN_USERNAME = "@kirito_2oo7"
+
+# Each admin has an independent broadcast mode
 broadcast_mode = set()
+
+
+# =========================================================
+# 2. LOGGING
+# =========================================================
 
 logging.basicConfig(
     level=logging.INFO,
@@ -40,178 +68,252 @@ logging.basicConfig(
         logging.StreamHandler(sys.stdout)
     ]
     )
+
 logger = logging.getLogger(__name__)
 
+
 # =========================================================
-# DATABASE
+# 3. DATABASE CONNECTION
 # =========================================================
 
+@contextmanager
 def get_connection():
-    return sqlite3.connect(DB_NAME, timeout=10)
 
+    conn = psycopg2.connect(**DB_CONFIG)
+
+    try:
+        yield conn
+        conn.commit()
+
+    except Exception:
+        conn.rollback()
+        raise
+
+    finally:
+        conn.close()
+
+
+# =========================================================
+# 4. DATABASE INITIALIZATION
+# =========================================================
 
 def init_database():
 
     with get_connection() as conn:
 
-        cursor = conn.cursor()
+        with conn.cursor() as cursor:
 
-        # Registered users
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS users (
-                user_id INTEGER PRIMARY KEY,
-                username TEXT,
-                first_name TEXT,
-                last_name TEXT,
-                registered_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-        """)
+            # Users table
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS users (
+                    user_id BIGINT PRIMARY KEY,
+                    username TEXT,
+                    first_name TEXT,
+                    last_name TEXT,
+                    registered_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
 
-        # Admins
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS admins (
-                user_id INTEGER PRIMARY KEY
-            )
-        """)
+            # Admins table
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS admins (
+                    user_id BIGINT PRIMARY KEY
+                )
+            """)
 
-        # Bot settings
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS settings (
-                setting_key TEXT PRIMARY KEY,
-                setting_value TEXT
-            )
-        """)
+            # Bot settings table
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS settings (
+                    setting_key TEXT PRIMARY KEY,
+                    setting_value TEXT
+                )
+            """)
 
-        # Save admin IDs
-        for admin_id in ADMIN_IDS:
-            cursor.execute(
-                "INSERT OR IGNORE INTO admins (user_id) VALUES (?)",
-                (admin_id,)
-            )
+            # Insert administrators
+            for admin_id in ADMIN_IDS:
 
-        # Default bot status
-        cursor.execute("""
-            INSERT OR IGNORE INTO settings
-            (setting_key, setting_value)
-            VALUES ('bot_active', '1')
-        """)
+                cursor.execute("""
+                    INSERT INTO admins (user_id)
+                    VALUES (%s)
+                    ON CONFLICT (user_id) DO NOTHING
+                """, (admin_id,))
 
-        conn.commit()
+            # Default bot status
+            cursor.execute("""
+                INSERT INTO settings (
+                    setting_key,
+                    setting_value
+                )
+                VALUES ('bot_active', '1')
 
+                ON CONFLICT (setting_key) DO NOTHING
+            """)
+
+    logger.info("PostgreSQL database initialized successfully.")
+
+
+# =========================================================
+# 5. DATABASE FUNCTIONS
+# =========================================================
 
 def register_user(user):
 
     with get_connection() as conn:
 
-        conn.execute("""
-            INSERT INTO users (
-                user_id,
-                username,
-                first_name,
-                last_name
-            )
-            VALUES (?, ?, ?, ?)
+        with conn.cursor() as cursor:
 
-            ON CONFLICT(user_id) DO UPDATE SET
-                username = excluded.username,
-                first_name = excluded.first_name,
-                last_name = excluded.last_name
-        """, (
-            user.id,
-            user.username,
-            user.first_name,
-            user.last_name
-        ))
+            cursor.execute("""
+                INSERT INTO users (
+                    user_id,
+                    username,
+                    first_name,
+                    last_name
+                )
+                VALUES (%s, %s, %s, %s)
+
+                ON CONFLICT (user_id)
+                DO UPDATE SET
+                    username = EXCLUDED.username,
+                    first_name = EXCLUDED.first_name,
+                    last_name = EXCLUDED.last_name
+            """, (
+                user.id,
+                user.username,
+                user.first_name,
+                user.last_name
+            ))
 
 
 def get_all_users():
 
     with get_connection() as conn:
 
-        cursor = conn.execute(
-            "SELECT user_id FROM users"
-        )
+        with conn.cursor() as cursor:
 
-        return [row[0] for row in cursor.fetchall()]
+            cursor.execute("""
+                SELECT user_id
+                FROM users
+                WHERE user_id NOT IN (
+                    SELECT user_id FROM admins
+                )
+            """)
+
+            return [row[0] for row in cursor.fetchall()]
 
 
 def get_user_count():
 
     with get_connection() as conn:
 
-        cursor = conn.execute(
-            "SELECT COUNT(*) FROM users"
-        )
+        with conn.cursor() as cursor:
 
-        return cursor.fetchone()[0]
+            cursor.execute("SELECT COUNT(*) FROM users")
+
+            return cursor.fetchone()[0]
+
+
+def is_registered(user_id):
+
+    with get_connection() as conn:
+
+        with conn.cursor() as cursor:
+
+            cursor.execute("""
+                SELECT 1 FROM users
+                WHERE user_id = %s
+            """, (user_id,))
+
+            return cursor.fetchone() is not None
 
 
 def is_admin(user_id):
 
     with get_connection() as conn:
 
-        cursor = conn.execute(
-            "SELECT 1 FROM admins WHERE user_id = ?",
-            (user_id,)
-        )
+        with conn.cursor() as cursor:
 
-        return cursor.fetchone() is not None
+            cursor.execute("""
+                SELECT 1 FROM admins
+                WHERE user_id = %s
+            """, (user_id,))
+
+            return cursor.fetchone() is not None
+
+
+def get_admin_ids():
+
+    with get_connection() as conn:
+
+        with conn.cursor() as cursor:
+
+            cursor.execute("SELECT user_id FROM admins")
+
+            return [row[0] for row in cursor.fetchall()]
 
 
 def get_bot_status():
 
     with get_connection() as conn:
 
-        cursor = conn.execute("""
-            SELECT setting_value
-            FROM settings
-            WHERE setting_key = 'bot_active'
-        """)
+        with conn.cursor() as cursor:
 
-        result = cursor.fetchone()
+            cursor.execute("""
+                SELECT setting_value
+                FROM settings
+                WHERE setting_key = 'bot_active'
+            """)
 
-        return result[0] == "1" if result else True
+            result = cursor.fetchone()
+
+            return result[0] == "1" if result else True
 
 
 def set_bot_status(status):
 
     with get_connection() as conn:
 
-        conn.execute("""
-            INSERT INTO settings (setting_key, setting_value)
-            VALUES ('bot_active', ?)
+        with conn.cursor() as cursor:
 
-            ON CONFLICT(setting_key)
-            DO UPDATE SET setting_value = excluded.setting_value
-        """, ("1" if status else "0",))
+            cursor.execute("""
+                INSERT INTO settings (
+                    setting_key,
+                    setting_value
+                )
+                VALUES ('bot_active', %s)
+
+                ON CONFLICT (setting_key)
+                DO UPDATE SET
+                    setting_value = EXCLUDED.setting_value
+            """, ("1" if status else "0",))
 
 
 # =========================================================
-# KEYBOARDS
+# 6. KEYBOARDS
 # =========================================================
 
 def main_keyboard(user_id):
+
+    if not is_admin(user_id):
+        return None
 
     markup = types.ReplyKeyboardMarkup(
         resize_keyboard=True
     )
 
-    if is_admin(user_id):
+    markup.row(
+        types.KeyboardButton("📃Xabar yuborish"),
+        types.KeyboardButton("🤖Bot holati")
+    )
 
-        markup.row(
-            types.KeyboardButton("📃Xabar yuborish"),
-            types.KeyboardButton("🤖Bot holati")
-        )
-
-        markup.row(
-            types.KeyboardButton("📊Statistika")
-        )
+    markup.row(
+        types.KeyboardButton("📊Statistika")
+    )
 
     return markup
 
 
 # =========================================================
-# START COMMAND
+# 7. START COMMAND
 # =========================================================
 
 @bot.message_handler(commands=["start"])
@@ -230,13 +332,15 @@ def start_command(message):
     bot.send_message(
         message.chat.id,
         "Assalomu alaykum! 👋\n\n"
-        "Bu bot o'yin natijalarini qabul qiladi.",
+        "Bu bot o'yin natijalarini qabul qiladi.\n\n"
+        "ℹ️ Yordam: /help\n"
+        "📢 Kanal: /join",
         reply_markup=main_keyboard(user.id)
     )
 
 
 # =========================================================
-# HELP COMMAND
+# 8. HELP COMMAND
 # =========================================================
 
 @bot.message_handler(commands=["help"])
@@ -244,12 +348,12 @@ def help_command(message):
 
     help_text = (
         "ℹ️ Bot haqida yordam\n\n"
-        "Ushbu bot o'yin natijalarini qabul qilish uchun "
-        "mo'ljallangan.\n\n"
+        "Ushbu bot o'yin natijalarini qabul qilish "
+        "uchun mo'ljallangan.\n\n"
         "❓ Muammo yuzaga keldimi?\n"
         "💡 Taklif yoki maslahatingiz bormi?\n\n"
         "Biz bilan bog'laning:\n"
-        "👤 Admin: @kirito_2oo7\n\n"
+        f"👤 Admin: {ADMIN_USERNAME}\n\n"
         "Barcha savol va takliflaringizni yuborishingiz mumkin!"
     )
 
@@ -261,7 +365,7 @@ def help_command(message):
 
 
 # =========================================================
-# JOIN CHANNEL COMMAND
+# 9. JOIN COMMAND
 # =========================================================
 
 @bot.message_handler(commands=["join"])
@@ -272,7 +376,7 @@ def join_command(message):
     keyboard.add(
         InlineKeyboardButton(
             text="📢 Kanalga qo'shilish",
-            url="https://t.me/Abdugofforov_Firdavs"
+            url=CHANNEL_URL
         )
     )
 
@@ -285,12 +389,11 @@ def join_command(message):
     )
 
 
-
 # =========================================================
-# BOT STATUS
+# 10. BOT STATUS
 # =========================================================
 
-def show_bot_status(chat_id):
+def show_bot_status(chat_id, message_id=None):
 
     active = get_bot_status()
 
@@ -318,11 +421,24 @@ def show_bot_status(chat_id):
             )
         )
 
-    bot.send_message(
-        chat_id,
-        f"🤖Bot holati: {status_text}",
-        reply_markup=keyboard
-    )
+    text = f"🤖Bot holati: {status_text}"
+
+    if message_id is None:
+
+        bot.send_message(
+            chat_id,
+            text,
+            reply_markup=keyboard
+        )
+
+    else:
+
+        bot.edit_message_text(
+            text,
+            chat_id,
+            message_id,
+            reply_markup=keyboard
+        )
 
 
 @bot.message_handler(
@@ -342,10 +458,12 @@ def status_button(message):
 def status_callback(call):
 
     if not is_admin(call.from_user.id):
+
         bot.answer_callback_query(
             call.id,
             "Sizda ruxsat yo'q!"
         )
+
         return
 
     new_status = call.data == "start_bot"
@@ -357,39 +475,23 @@ def status_callback(call):
         "Bot holati o'zgartirildi!"
     )
 
-    try:
-        bot.edit_message_reply_markup(
-            call.message.chat.id,
-            call.message.message_id,
-            reply_markup=None
-        )
-    except Exception:
-        pass
-
-    show_bot_status(call.message.chat.id)
+    show_bot_status(
+        call.message.chat.id,
+        call.message.message_id
+    )
 
 
 # =========================================================
-# STATISTICS
+# 11. STATISTICS
 # =========================================================
 
-@bot.message_handler(
-    commands=["stats"]
-)
+@bot.message_handler(commands=["stats"])
 def stats_command(message):
 
     if not is_admin(message.from_user.id):
         return
 
-    count = get_user_count()
-
-    bot.send_message(
-        message.chat.id,
-        f"📊 Bot statistikasi\n\n"
-        f"👥 Ro'yxatdan o'tgan foydalanuvchilar: {count}\n"
-        f"🤖 Bot holati: "
-        f"{'Ishlamoqda 🟢' if get_bot_status() else "To'xtatilgan 🔴"}"
-    )
+    send_statistics(message.chat.id)
 
 
 @bot.message_handler(
@@ -400,16 +502,29 @@ def stats_button(message):
     if not is_admin(message.from_user.id):
         return
 
+    send_statistics(message.chat.id)
+
+
+def send_statistics(chat_id):
+
     count = get_user_count()
 
+    status = (
+        "Ishlamoqda 🟢"
+        if get_bot_status()
+        else "To'xtatilgan 🔴"
+    )
+
     bot.send_message(
-        message.chat.id,
-        f"📊 Jami foydalanuvchilar: {count}"
+        chat_id,
+        "📊 Bot statistikasi\n\n"
+        f"👥 Jami foydalanuvchilar: {count}\n"
+        f"🤖 Bot holati: {status}"
     )
 
 
 # =========================================================
-# BROADCAST
+# 12. BROADCAST
 # =========================================================
 
 @bot.message_handler(
@@ -420,14 +535,16 @@ def start_broadcast(message):
     if not is_admin(message.from_user.id):
         return
 
-    broadcast_mode.add(message.from_user.id)
+    admin_id = message.from_user.id
+
+    broadcast_mode.add(admin_id)
 
     bot.send_message(
         message.chat.id,
         "❇️ Yuboriladigan xabarni yuboring.\n\n"
         "Matn, rasm, video, audio, hujjat yoki stiker "
         "yuborishingiz mumkin.\n\n"
-        "Bekor qilish uchun /cancel buyrug'ini yuboring."
+        "Bekor qilish uchun /cancel yuboring."
     )
 
 
@@ -435,6 +552,9 @@ def start_broadcast(message):
 def cancel_command(message):
 
     admin_id = message.from_user.id
+
+    if not is_admin(admin_id):
+        return
 
     if admin_id in broadcast_mode:
 
@@ -455,18 +575,19 @@ def cancel_command(message):
 
 def broadcast_message(message):
 
+    admin_id = message.from_user.id
+
     users = get_all_users()
 
     success = 0
     failed = 0
 
-    admin_id = message.from_user.id
+    bot.send_message(
+        message.chat.id,
+        f"⏳ Xabar {len(users)} ta foydalanuvchiga yuborilmoqda..."
+    )
 
     for user_id in users:
-
-        # Don't broadcast to administrators
-        if is_admin(user_id):
-            continue
 
         try:
 
@@ -483,7 +604,7 @@ def broadcast_message(message):
             failed += 1
 
             logger.warning(
-                "Broadcast failed for %s: %s",
+                "Broadcast failed for user %s: %s",
                 user_id,
                 e
             )
@@ -499,7 +620,7 @@ def broadcast_message(message):
 
 
 # =========================================================
-# ADMIN REPLY
+# 13. ADMIN REPLY
 # =========================================================
 
 def admin_reply(message):
@@ -518,31 +639,26 @@ def admin_reply(message):
         return False
 
     user_id = int(user_id_text)
+
     reply_text = lines[1].strip()
 
     if not reply_text:
+
         bot.send_message(
             message.chat.id,
             "❌ Javob matni bo'sh."
         )
+
         return True
 
-    # Only allow replies to registered users
-    with get_connection() as conn:
+    if not is_registered(user_id):
 
-        cursor = conn.execute(
-            "SELECT 1 FROM users WHERE user_id = ?",
-            (user_id,)
+        bot.send_message(
+            message.chat.id,
+            "❌ Bu foydalanuvchi bazada topilmadi."
         )
 
-        if cursor.fetchone() is None:
-
-            bot.send_message(
-                message.chat.id,
-                "❌ Bu foydalanuvchi bazada topilmadi."
-            )
-
-            return True
+        return True
 
     try:
 
@@ -558,7 +674,11 @@ def admin_reply(message):
 
     except Exception as e:
 
-        logger.error("Reply failed: %s", e)
+        logger.error(
+            "Admin reply failed for user %s: %s",
+            user_id,
+            e
+        )
 
         bot.send_message(
             message.chat.id,
@@ -570,7 +690,7 @@ def admin_reply(message):
 
 
 # =========================================================
-# MAIN MESSAGE HANDLER
+# 14. MAIN MESSAGE HANDLER
 # =========================================================
 
 @bot.message_handler(
@@ -583,19 +703,25 @@ def admin_reply(message):
         "sticker",
         "animation",
         "voice",
-        "video_note"
+        "video_note",
+        "contact",
+        "location",
+        "venue",
+        "dice",
+        "poll"
     ]
 )
 def handle_messages(message):
 
     user = message.from_user
+
     user_id = user.id
 
-    # Save or update user information
+    # Register or update user
     register_user(user)
 
     # -----------------------------------------------------
-    # ADMIN MESSAGE
+    # ADMIN MESSAGES
     # -----------------------------------------------------
 
     if is_admin(user_id):
@@ -604,31 +730,31 @@ def handle_messages(message):
         if user_id in broadcast_mode:
 
             broadcast_message(message)
+
             return
 
-        # Admin reply format:
-        # 123456789
-        # Hello!
-
+        # Reply to user
         if admin_reply(message):
             return
 
-        # Admin sent an ordinary message
-        bot.send_message(
-            message.chat.id,
-            "Admin panelidan foydalaning.\n\n"
-            "Foydalanuvchiga javob berish uchun:\n"
-            "`USER_ID`\n"
-            "`Your message`",
-            parse_mode="Markdown"
-        )
+        # Other admin messages
+        if message.content_type == "text":
+
+            bot.send_message(
+                message.chat.id,
+                "Admin panelidan foydalaning.\n\n"
+                "Foydalanuvchiga javob berish uchun:\n\n"
+                "USER_ID\n"
+                "Your message"
+            )
 
         return
 
     # -----------------------------------------------------
-    # NORMAL USER MESSAGE
+    # NORMAL USER MESSAGES
     # -----------------------------------------------------
 
+    # Check whether bot is active
     if not get_bot_status():
 
         bot.send_message(
@@ -638,24 +764,23 @@ def handle_messages(message):
 
         return
 
-    # Send user's message to all admins
     username = (
         f"@{user.username}"
         if user.username
         else "Username mavjud emas"
     )
 
-    for admin_id in ADMIN_IDS:
+    # Send user information and message to admins
+    for admin_id in get_admin_ids():
 
         try:
 
             bot.send_message(
                 admin_id,
-                f"📩 Yangi xabar!\n\n"
+                "📩 Yangi xabar!\n\n"
                 f"👤 Ism: {user.first_name}\n"
                 f"🔗 Username: {username}\n"
-                f"🆔 User ID: `{user_id}`",
-                parse_mode="Markdown"
+                f"🆔 User ID: {user_id}"
             )
 
             bot.copy_message(
@@ -679,17 +804,37 @@ def handle_messages(message):
 
 
 # =========================================================
-# RUN BOT
+# 15. BOT STARTUP
 # =========================================================
 
 if __name__ == "__main__":
 
-    init_database()
+    try:
 
-    print("Your bot is running...")
+        # Initialize PostgreSQL
+        init_database()
 
-    bot.infinity_polling(
-        skip_pending=True,
-        timeout=30,
-        long_polling_timeout=30
-    )
+        # Test database
+        print("PostgreSQL connected successfully!")
+        print("Registered users:", get_user_count())
+
+        # Register Telegram commands
+        bot.set_my_commands([
+            types.BotCommand("start", "Botni ishga tushirish"),
+            types.BotCommand("help", "Yordam va aloqa"),
+            types.BotCommand("join", "Bizning kanalimiz")
+        ])
+
+        print("Your bot is running...")
+
+        bot.infinity_polling(
+            skip_pending=True,
+            timeout=30,
+            long_polling_timeout=25
+        )
+
+    except Exception:
+
+        logger.exception("Bot stopped because of an error.")
+
+        raise
