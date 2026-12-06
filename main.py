@@ -8,7 +8,7 @@ import os
 load_dotenv()
 API_key = os.getenv("BOT_TOKEN")
 #bot_username = os.getenv("BOT_USERNAME")
-print(API_key)
+
 bot = telebot.TeleBot(API_key)
 
 
